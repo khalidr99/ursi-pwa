@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+<meta name="theme-color" content="#0e0f13" />
+<link rel="manifest" href="./manifest.webmanifest" />
+<link rel="icon" href="./icons/icon-192.png" />
+<link rel="apple-touch-icon" href="./icons/icon-192.png" />
+<title>URSI Gold Alert</title>
+<style>
+  html, body, #root { height: 100%; margin: 0; }
+  body { background:#0e0f13; color:#eae6da; font-family:'Segoe UI',Tahoma,sans-serif; }
+  .card { background:#1a1c22; border-radius:16px; padding:24px; margin:16px 0; }
+  .muted { opacity:.6; font-size:13px; }
+  .row { max-width:480px; margin:0 auto; padding:20px; text-align:center; }
+  button.install { background:#d4af37; color:#0e0f13; border:none; border-radius:10px; padding:10px 18px; font-weight:bold; cursor:pointer; }
+  .log-item { font-size:13px; padding:6px 0; border-bottom:1px solid #2a2c33; text-align:right; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script src="./indicators.js"></script>
+<script src="./db.js"></script>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+<script>
+const { useState, useEffect, useRef, useCallback, createElement: h } = React;
+
+const URSI_LENGTH = 14, SIGNAL_LENGTH = 14, OVERBOUGHT = 70, OVERSOLD = 30;
+const MAX_SAMPLES = 500, POLL_MS = 30000;
+
+function playBeep() {
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const osc = ctx.createOscillator(), gain = ctx.createGain();
+    osc.type = 'sine'; osc.frequency.value = 880; gain.gain.value = 0.2;
+    osc.connect(gain); gain.connect(ctx.destination);
+    osc.start(); osc.stop(ctx.currentTime + 0.35);
+  } catch (e) {}
+}
+
+async function notify(title, body) {
+  playBeep();
+  if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
+  if ('serviceWorker' in navigator) {
+    const reg = await navigator.serviceWorker.ready;
+    reg.showNotification(title, {
+      body, icon: './icons/icon-192.png', badge: './icons/icon-192.png',
+      vibrate: [200, 100, 200, 100, 200], tag: 'ursi-alert-' + Date.now(), renotify: true
+    });
+  } else if (Notification.permission === 'granted') {
+    new Notification(title, { body });
+  }
+}
+
+function App() {
+  const [price, setPrice] = useState(null);
+  const [ursiVal, setUrsiVal] = useState(null);
+  const [signalVal, setSignalVal] = useState(null);
+  const [log, setLog] = useState([]);
+  const [notifPerm, setNotifPerm] = useState(typeof Notification !== 'undefined' ? Notification.permission : 'unsupported');
+  const [installEvt, setInstallEvt] = useState(null);
+  const [bgSyncSupported, setBgSyncSupported] = useState(false);
+  const [swReady, setSwReady] = useState(false);
+
+  const addLog = useCallback((msg) => {
+    setLog((l) => [{ t: new Date().toLocaleTimeString('ar'), msg }, ...l].slice(0, 30));
+  }, []);
+
+  const evalOnPage = useCallback(async () => {
+    try {
+      const res = await fetch('https://api.gold-api.com/price/XAU');
+      const data = await res.json();
+      const p = data.price;
+      setPrice(p);
+
+      const closes = ((await ursiDbGet('closes')) || []).concat(p).slice(-MAX_SAMPLES);
+      await ursiDbSet('closes', closes);
+      if (closes.length < URSI_LENGTH + 2) return;
+
+      const { ursi, signal } = ultimateRSI(closes, URSI_LENGTH, SIGNAL_LENGTH);
+      const last = ursi.length - 1;
+      const curU = ursi[last], prevU = ursi[last - 1];
+      const curS = signal[last], prevS = signal[last - 1];
+      setUrsiVal(curU); setSignalVal(curS);
+
+      if (prevU <= OVERBOUGHT && curU > OVERBOUGHT) { notify('URSI ذهب - تشبع شرائي', `URSI صعد فوق ${OVERBOUGHT} (${curU.toFixed(1)})`); addLog(`⬆️ URSI صعد فوق ${OVERBOUGHT}: ${curU.toFixed(2)}`); }
+      if (prevU >= OVERSOLD && curU < OVERSOLD) { notify('URSI ذهب - تشبع بيعي', `URSI هبط تحت ${OVERSOLD} (${curU.toFixed(1)})`); addLog(`⬇️ URSI هبط تحت ${OVERSOLD}: ${curU.toFixed(2)}`); }
+      if (prevS <= prevU && curS > curU && curU > OVERBOUGHT) { notify('تقاطع EMA فوق 70', `الإشارة قطعت URSI صعودًا (${curU.toFixed(1)})`); addLog('🔀 تقاطع EMA صعودًا فوق 70'); }
+      if (prevS >= prevU && curS < curU && curU < OVERSOLD) { notify('تقاطع EMA تحت 30', `الإشارة قطعت URSI هبوطًا (${curU.toFixed(1)})`); addLog('🔀 تقاطع EMA هبوطًا تحت 30'); }
+    } catch (e) {
+      addLog('⚠️ تعذر جلب السعر، إعادة المحاولة لاحقًا');
+    }
+  }, [addLog]);
+
+  useEffect(() => {
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('./sw.js').then(async (reg) => {
+        setSwReady(true);
+        if ('periodicSync' in reg) {
+          try {
+            const status = await navigator.permissions.query({ name: 'periodic-background-sync' });
+            if (status.state === 'granted') {
+              await reg.periodicSync.register('ursi-check', { minInterval: 15 * 60 * 1000 });
+              setBgSyncSupported(true);
+            }
+          } catch (e) {}
+        }
+      });
+      navigator.serviceWorker.addEventListener('message', (event) => {
+        if (event.data?.type === 'ursi-alert') addLog(`🔔 ${event.data.title}`);
+      });
+    }
+
+    window.addEventListener('beforeinstallprompt', (e) => {
+      e.preventDefault();
+      setInstallEvt(e);
+    });
+
+    evalOnPage();
+    const id = setInterval(evalOnPage, POLL_MS);
+    return () => clearInterval(id);
+  }, [evalOnPage, addLog]);
+
+  const askPermission = async () => {
+    const p = await Notification.requestPermission();
+    setNotifPerm(p);
+  };
+
+  const doInstall = async () => {
+    if (!installEvt) return;
+    installEvt.prompt();
+    await installEvt.userChoice;
+    setInstallEvt(null);
+  };
+
+  const zoneColor = ursiVal == null ? '#999' : ursiVal > OVERBOUGHT ? '#e05c5c' : ursiVal < OVERSOLD ? '#4caf7d' : '#d4af37';
+
+  return h('div', { className: 'row' },
+    h('h2', { style: { color: '#d4af37', marginBottom: 4 } }, 'URSI Gold Alert'),
+    h('p', { className: 'muted', style: { marginTop: 0 } }, `Ultimate RSI(${URSI_LENGTH}) + EMA(${SIGNAL_LENGTH}) — XAUUSD`),
+
+    notifPerm !== 'granted' && h('div', { className: 'card' },
+      h('div', { className: 'muted', style: { marginBottom: 10 } }, 'فعّل الإشعارات عشان توصلك التنبيهات الصوتية والمرئية'),
+      h('button', { className: 'install', onClick: askPermission }, 'تفعيل الإشعارات')
+    ),
+
+    installEvt && h('div', { className: 'card' },
+      h('div', { className: 'muted', style: { marginBottom: 10 } }, 'ثبّت التطبيق على شاشتك الرئيسية ليشتغل مثل تطبيق أصلي'),
+      h('button', { className: 'install', onClick: doInstall }, 'تثبيت التطبيق')
+    ),
+
+    h('div', { className: 'card' },
+      h('div', { className: 'muted' }, 'سعر الذهب (أونصة)'),
+      h('div', { style: { fontSize: 32, fontWeight: 'bold' } }, price ? `$${price.toFixed(2)}` : '...')
+    ),
+
+    h('div', { className: 'card' },
+      h('div', { className: 'muted' }, 'URSI'),
+      h('div', { style: { fontSize: 40, fontWeight: 'bold', color: zoneColor } }, ursiVal != null ? ursiVal.toFixed(1) : '—'),
+      h('div', { className: 'muted' }, `خط الإشارة (EMA): ${signalVal != null ? signalVal.toFixed(1) : '—'}`),
+      h('div', { className: 'muted', style: { fontSize: 12, marginTop: 6 } }, `تشبع شرائي > ${OVERBOUGHT} · تشبع بيعي < ${OVERSOLD}`)
+    ),
+
+    h('div', { className: 'muted', style: { fontSize: 12, textAlign: 'right', marginBottom: 8 } },
+      `Service Worker: ${swReady ? '✅ يعمل' : '...'} · مزامنة خلفية دورية: ${bgSyncSupported ? '✅ مفعّلة' : '❌ غير مدعومة على هذا المتصفح'}`
+    ),
+
+    h('div', { style: { textAlign: 'right' } },
+      h('div', { className: 'muted', style: { marginBottom: 6 } }, 'سجل التنبيهات'),
+      log.length === 0 && h('div', { className: 'muted', style: { fontSize: 13 } },
+        `لسه ما فيه تنبيهات — يحتاج التطبيق جمع ${URSI_LENGTH}+ عينة سعر قبل ما يبدأ يحسب URSI بدقة.`),
+      log.map((l, i) => h('div', { className: 'log-item', key: i },
+        h('span', { className: 'muted' }, l.t), ' — ', l.msg))
+    )
+  );
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(h(App));
+</script>
+</body>
+</html>
